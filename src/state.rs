@@ -337,7 +337,9 @@ impl AppState {
             Ok(value) => {
                 let trimmed = value.trim();
                 if trimmed.len() > 128 || !trimmed.bytes().all(|b| (b' '..=b'~').contains(&b)) {
-                    anyhow::bail!("GALLY_INVITE_CODE must contain at most 128 printable ASCII characters");
+                    anyhow::bail!(
+                        "GALLY_INVITE_CODE must contain at most 128 printable ASCII characters"
+                    );
                 }
                 (!trimmed.is_empty()).then(|| trimmed.to_owned())
             }
