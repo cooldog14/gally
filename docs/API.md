@@ -14,7 +14,7 @@ type is `415`. A bodyless request is allowed.
 
 ### Keys, slugs, and stored names
 
-- `X-Gallery-Key` is the owner credential. The server trims it and accepts 6–128 characters. The [browser forms](getting-started.md#create-or-reopen-a-gallery) are stricter.
+- `X-Gallery-Key` is the owner credential. The server trims it and accepts 6–128 characters. The [browser](getting-started.md#create-or-reopen-a-gallery) requires visible ASCII and, for new keys only, a capital letter and a symbol.
 - `X-Gallery-Slug` selects the target gallery for uploads. It is optional for
   a full-body upload (absent = mint a new gallery) and required for chunked
   uploads.
