@@ -12,6 +12,8 @@ Open [the local gallery](http://127.0.0.1:8000). This run uses plain HTTP and do
 
 Choose Upload on the home page. Gally asks for a new owner key with at least 12 characters, a capital letter, and a symbol. Use Copy key to save it; Show key in edit mode brings the banner back if you dismissed it.
 
+If prompted for an invite code, enter the value shared by the site operator, not the setting name `GALLY_INVITE_CODE`. An invite code is only needed when creating a gallery.
+
 Save the gallery link as well. The words and suffix in the link are a generated identifier, not your secret. A home-page upload always creates a new gallery, even with a key you have used before. To edit an existing gallery, open its link and enter the key. The entry form accepts 6–128 visible ASCII characters without spaces. If you lose the key, you cannot edit or delete the gallery as its owner.
 
 ## Share a gallery
