@@ -1,9 +1,6 @@
 # Gally HTTP API
 
-The contract between the bundled client and the Rust server. Everything is
-same-origin; there are no external services. Base URL is
-`http://127.0.0.1:8000` locally; in production it is behind the TLS reverse
-proxy.
+The contract between the bundled client and the server. For the local base URL and production setup, see [Get started](getting-started.md).
 
 JSON is used for control responses. Upload bodies are raw bytes. Media
 responses are the stored file (or its JPEG preview). The bundled client in
@@ -17,9 +14,7 @@ type is `415`. A bodyless request is allowed.
 
 ### Keys, slugs, and stored names
 
-- `X-Gallery-Key` is the owner credential. The server trims it and accepts
-  6–128 characters. The bundled UI is stricter: visible ASCII with no spaces;
-  newly created keys need 12+ characters, a capital, and a symbol.
+- `X-Gallery-Key` is the owner credential. The server trims it and accepts 6–128 characters. The [browser forms](getting-started.md#create-or-reopen-a-gallery) are stricter.
 - `X-Gallery-Slug` selects the target gallery for uploads. It is optional for
   a full-body upload (absent = mint a new gallery) and required for chunked
   uploads.
@@ -305,10 +300,7 @@ uploads without `Content-Length` reserve incrementally. Idle `.part-*`
 prefixes still count toward gallery quota and use disk space until reclaimed
 after one hour. Disk accounting cannot reserve space against other processes.
 
-Limits: `GALLY_MAX_BYTES` (10 GiB), `GALLY_GALLERY_MAX_BYTES` (5 GiB),
-`GALLY_GALLERY_MAX_PHOTOS` (5000), `GALLY_MIN_FREE_BYTES` (2 GiB),
-`GALLY_UPLOAD_SLOTS` (32 global), `GALLY_UPLOAD_SLOTS_PER_IP` (4). Disable the
-gallery/free-space limits with `0`.
+See [configuration](configuration.md) for upload size, quota, free-space, and concurrency limits.
 
 EXIF capture time is extracted only from files of 16 MiB or less (also for
 startup backfill). Larger files are stored unchanged and keep the normal
@@ -461,12 +453,16 @@ A `202` carries the committed offset; send the next chunk from it. On
 `409 offset mismatch` jump to `received`; on `410 upload expired` restart at
 zero with the same id.
 
-Protect a gallery, then unlock with the viewer password and reuse the cookie:
+Protect a gallery, make it public, then unlock with the viewer password and reuse the cookie:
 
 ```sh
 curl -fsS -X POST "http://127.0.0.1:8000/api/galleries/$SLUG/lock" \
   -H "X-Gallery-Key: $KEY" -H 'Content-Type: application/json' \
   -d '{"password":"viewer-pass"}'
+
+curl -fsS -X POST "http://127.0.0.1:8000/api/galleries/$SLUG/visibility" \
+  -H "X-Gallery-Key: $KEY" -H 'Content-Type: application/json' \
+  -d '{"public":true}'
 
 NAME=$(curl -fsS -c jar -X GET \
   "http://127.0.0.1:8000/api/galleries/$SLUG/photos" \
@@ -500,9 +496,7 @@ curl -fsS -b admin.jar http://127.0.0.1:8000/api/admin/galleries
   visibility change, or viewer-password change survives a power cut.
 - A photo delete parks and syncs the file before committing the database
   change. Startup restores a parked file if the photo row survived, or
-  removes it if the delete committed.
+  [quarantines it](deployment.md#backup-and-restore) if the row is gone.
 - A gallery delete refuses to touch the row if `photos/` cannot be read; a
   partial sweep after the row is gone returns `500`.
-- The server is single-node. The data-dir lock prevents a second writer; the
-  rate limits and admin tokens are in process memory; the media-cookie secret
-  must be stable across restarts (`GALLY_MEDIA_SECRET` or the generated file).
+- See [server and storage design](design.md#server-and-storage) for the data-dir lock, session state, and media cookies.

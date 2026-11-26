@@ -155,8 +155,9 @@ Don't: `Oops! Something went wrong.`
 - **MUST** update `docs/configuration.md` for a new or changed environment
   variable, `docs/deployment.md` for an operator-visible change, and
   `docs/API.md` for an HTTP contract change.
-- **MUST** update `README.md` when the entry point, quickstart, or doc index
-  changes.
+- **MUST** update `README.md` when the project entry point changes,
+  `docs/getting-started.md` when the quickstart changes, and `docs/README.md`
+  when the documentation index changes.
 - **MUST** keep this file current when a rule changes.
 - Commits **SHOULD** have a clear imperative subject and a body explaining
   why; conventional prefixes (`fix:`, `feat:`, `ci:`) are optional.

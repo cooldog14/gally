@@ -1,14 +1,11 @@
 # Deployment
 
-Single node only: local disk plus SQLite. Environment variables are documented
-in [configuration.md](configuration.md); the HTTP contract is in
-[API.md](API.md).
+See the [configuration reference](configuration.md) for environment variables and [troubleshooting](troubleshooting.md) for common failures.
 
 ## Production (single node, Docker)
 
 `compose.yaml` runs the server and a `backup` sidecar from the same image, both
-as UID/GID `10001`. CI publishes the image to GHCR on every push to `master`
-(`latest` and `sha-<commit>`) and on `v*` tags (the tag name):
+as UID/GID `10001`. After application and image checks pass, CI publishes to GHCR on pushes and manual runs for `master` or `v*` tags. It publishes `sha-<short-commit>` plus `latest` for `master` or the matching version tag:
 
 ```sh
 # .env beside compose.yaml, chmod 600
@@ -19,8 +16,7 @@ GALLY_MEDIA_SECRET=...
 GALLY_SECURE_COOKIES=1
 ```
 
-`GALLY_MEDIA_SECRET` must be at least 32 bytes; shorter values fail startup.
-Rotating it invalidates all media cookies.
+See [configuration](configuration.md) for the media secret requirements.
 
 ```sh
 docker compose pull
@@ -87,17 +83,9 @@ that file from zero. `docker compose down` does the same.
 The named volumes (`gally-data`, `gally-backups`) inherit the image's
 ownership. A host bind mount does not: `chown -R 10001:10001 ./data` (and
 `./backups`) first, or the app cannot create its lock, secret, and database.
-The app leaves the root's own mode as-is; `photos/` is `0700`, and
-`galleries.db` (with `-wal`/`-shm`) and `.gally-media-secret` are `0600`. It
-warns if the root is group/other-accessible or not owned by the app user. Use
-a dedicated directory — never `/tmp`, `/`, or a shared web root. Keep `.env`
-`0600`; it holds secrets.
+See [data directory permissions](configuration.md#data-directory). Keep `.env` mode `0600`; it holds secrets.
 
-Server-side previews are generated at upload time for new
-JPG/PNG/GIF/WebP/BMP/ICO photos. Photos uploaded before this version have no
-preview and the grid falls back to the original; there is no backfill command.
-Browser-generated HEIC previews are optional and limited to originals up
-to 8 MiB. HEIC originals remain downloadable without a preview.
+See the [media contract](API.md#get-photosname-and-get-photosthumbnamejpg) for server previews. Browser-generated HEIC previews are optional and limited to originals up to 8 MiB. HEIC originals remain downloadable without a preview.
 
 ## Admin
 
@@ -122,19 +110,11 @@ still works for a future upload. The admin session lasts 24 hours; login is
 rate-limited and locks out after repeated failures. Use **Log out** on a shared
 machine.
 
-`GALLY_INVITE_CODE` is separate: it gates creation of new galleries, not admin
-access. Existing galleries never need the invite. Wrong codes count toward
-the 10/min/IP failure bucket; the first attempts are `403`, and further
-attempts are `429` once the bucket is full. A correct code still works.
+The [invite code](configuration.md) is separate from admin access.
 
 ## Health and metrics
 
-- `GET /healthz` returns 200 when the `galleries` and `photos` tables are
-  readable, the photos directory is readable, and free space is at least
-  `GALLY_MIN_FREE_BYTES`; otherwise 503 with `{"ok":false,...}`. Use it for
-  proxy and container checks. Expired upload temps are reaped by a background
-  sweep every ten minutes (and opportunistically by `/healthz`), so upload
-  cleanup does not depend on an external probe.
+- Use [the health endpoint](API.md#get-healthz) for proxy and container checks. Upload cleanup does not depend on an external probe.
 - `GET /metrics` exposes Prometheus text only to an actual loopback socket
   peer that is not a trusted proxy, without `X-Forwarded-For`. A forwarded
   address does not make a scrape local. On Docker, scrape from the app's
@@ -383,10 +363,7 @@ former configuration, including any former overrides. New writes to the
 recovered volume will not be on the former volume. Do not use `down -v` or
 delete the former or restore volumes during the drills or cutover.
 
-Setting `GALLY_MEDIA_SECRET` in `.env` keeps media-cookie signing stable
-across restores; it must be at least 32 bytes, and rotating it invalidates all
-media cookies. The generated `<GALLY_ROOT>/.gally-media-secret` is 32 random
-bytes (`0600`) and is not in the snapshot. Startup recounts photo counts and
+To keep media cookies valid across restores, configure the same [media secret](configuration.md) in `.env`. The generated secret is not in the snapshot. Startup recounts photo counts and
 byte totals, rebuilds the listing from the restored photos directory, and
 sweeps upload/thumbnail temps.
 
@@ -405,15 +382,4 @@ There is no built-in alerting or dashboard. Watch at least:
 - `/healthz` from an external checker and `/metrics` from a local Prometheus
   scrape, if you run one.
 
-## Scaling ceiling
-
-One node only: state is local disk plus SQLite (`galleries.db`) plus photos,
-and a startup flock on `<GALLY_ROOT>/.gally.lock` prevents a second instance.
-Per-IP rate limits are in process memory. Stateless signed media cookies
-survive process restarts and allow any future instance sharing the same
-signing secret; DB-backed paginated listings remove the per-view
-whole-directory scan. They still do not make the app multi-node.
-
-Multi-node would need S3-compatible object storage for photos, Postgres or
-another shared database, and rate limiting at the edge. **That is not
-implemented.** Scale vertically instead: bigger disk, more upload slots.
+For capacity planning, see the [single-node design](design.md#server-and-storage).

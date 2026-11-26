@@ -1,6 +1,6 @@
-# Development
+# Contribute
 
-The server is a Rust binary. The client is static files with no build step.
+Follow the [repository rules](../AGENTS.md) when changing the project. Use the [local setup guide](getting-started.md) to run it.
 
 ## Tests
 
@@ -17,23 +17,16 @@ cargo test --release --features stress --test stress
 ```
 
 ## Format and lint
-
+From the repository root, run the format, lint, and release build checks:
 ```sh
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
+cargo build --release
 ```
 
 ## CI
 
-`.github/workflows/ci.yml` runs on push, pull requests, and manual dispatch on
-`ubuntu-latest`. The test job runs `cargo fmt --check`,
-`cargo clippy --all-targets -- -D warnings`, `cargo test`, and
-`cargo build --release`. After that job passes, the Docker job builds the image,
-validates `compose.yaml`, and smoke-tests the container's `/healthz`.
-Only pushes and manual runs for `master` or `v*` tags publish to GHCR, and
-only after those image checks pass. They publish a `sha-<short-commit>` tag
-plus `latest` for `master` or the matching version tag for a tag ref.
-The stress suite is not run in CI.
+The [CI workflow](../.github/workflows/ci.yml) runs the application checks on push, pull requests, and manual dispatch on Linux. After they pass, it builds the image, validates Compose, and checks the running container's health endpoint. The stress suite is not run in CI. See [deployment](deployment.md#production-single-node-docker) for image publishing and tags.
 
 ## Image checks
 
