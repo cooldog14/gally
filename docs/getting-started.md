@@ -18,6 +18,6 @@ Save the gallery link as well. The words and suffix in the link are a generated 
 
 ## Share a gallery
 
-New galleries are private. In Edit, select Public to let others open the link. To require a viewer password, save it in Protect while the gallery is still private, then select Public in Edit. A viewer password only gates a public gallery and is separate from the owner key. Copy the gallery link from your browser’s address bar and share it with the viewer password if set, not the owner key.
+New galleries are private. In **Edit → Share**, choose who can open the gallery: only you with your owner key, anyone with the link and a viewer password, or anyone with the link alone. **Save** applies the choice and any new password together. Leave the password blank to keep an existing one. Private mode keeps it for later; link-only sharing removes it. Copy the gallery link from your browser’s address bar. Share the viewer password if needed, not the owner key.
 
 If something goes wrong, see [troubleshooting](troubleshooting.md).
