@@ -47,7 +47,9 @@ Do not build:
 
 - accounts, logins, email, password reset, or key recovery;
 - albums, folders, tags, or search;
-- multi-node, S3, Postgres, Redis, or external queues;
+- multi-node, S3, or Postgres in the SQLite release; the separate cloud
+  redesign in `cloud/` explicitly replaces those single-node choices;
+- Redis or an external queue;
 - image/video editing or transcoding;
 - feeds, discovery, likes, comments, analytics, or tracking;
 - a frontend framework or build step;
@@ -172,6 +174,9 @@ Don't: `Oops! Something went wrong.`
   DB open/recount and other CPU/disk work.
 - DB access stays synchronous behind `Mutex<Connection>`; do not add an async
   DB layer or ORM.
+- The synchronous SQLite rule applies to the SQLite release only. Keep the
+  cloud PostgreSQL migrations in `cloud/migrations/` and run them separately
+  from API startup.
 - Keep routes in `src/routes.rs` and schema/migrations in `src/db.rs` until a
   split clearly removes code.
 - No abstraction for one caller; delete dead code instead of leaving a shim.

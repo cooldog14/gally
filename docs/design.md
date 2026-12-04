@@ -15,3 +15,87 @@ Gally runs on one node. SQLite indexes photos on local disk, a startup lock prev
 Gally stores uploads byte for byte. Previews are separate files, and listings sort by EXIF `DateTimeOriginal` when available, otherwise by upload time. The capture-time migration backfills existing libraries once; the [upload contract](API.md#put-apiphotosname) explains the EXIF size cutoff.
 
 The browser sends 8 MiB chunks and resumes from the server's committed offset after a failure. Other clients can also send [the whole file in one request](API.md#full-body-upload). For what happens after a restart or failed write, see [failure behavior](API.md#failure-behavior).
+
+## Cloud target: replaceable API replicas
+
+The design above is the current release. The target replaces its storage and
+upload internals, not its Rust server, build-free client, gallery URLs, or
+owner-key/viewer-password model. The acceptance test is to remove an API
+replica during an upload and finish it through another, without sticky
+sessions, shared mounts, duplicate photos, or lost quota reservations.
+
+| Component | Owns | AWS deployment |
+|---|---|---|
+| Rust API | Auth, listings, upload tickets, authorized media reads; no durable local state | Two ECS Fargate tasks behind an ALB, one task per availability zone at minimum |
+| Metadata | Galleries, visibility, hashes, photo references, upload reservations, admin sessions, credential limits, job records | RDS PostgreSQL; Multi-AZ for an availability claim |
+| Media | Immutable original bytes and replaceable previews; no public reads | Private versioned S3; separate IAM permissions for API, worker, and backup |
+| Background jobs | Previews, EXIF extraction, expired uploads, physical object cleanup | Scheduled bounded Lambda batches, claiming work in PostgreSQL |
+
+Keep PostgreSQL authoritative for access and visibility. Stream authorized
+reads from the bucket through the API, preserving range requests and private
+cache rules. Don't issue media download URLs that would outlive a visibility
+or password change. Signed upload URLs grant only a specific multipart part,
+never a read or a finalization. Retain the same media-cookie signing secret
+across replicas. Move admin sessions and credential-attempt budgets into
+PostgreSQL; apply coarse public traffic limits at the edge and keep CPU
+concurrency limits local. Keep admin routes and metrics off the public
+listener. Use no Redis, shared filesystem, or cluster scheduler on top of ECS.
+
+### Upload and deletion protocol
+
+1. **Reserve.** The API authenticates the owner, locks the gallery row in a
+   short PostgreSQL transaction, reserves the declared bytes and one photo
+   slot, and records an upload ID and unique object key. Retrying a matching
+   ID returns the same reservation; conflicting metadata is rejected. No
+   network call happens inside the transaction.
+2. **Transfer.** The browser uploads parts directly to S3 using short-lived
+   signed URLs constrained to the planned part number, size, and checksum.
+   The API reports S3's accepted parts on resume; instance memory and local
+   temporary files are not part of the protocol. This replaces both legacy
+   upload forms; other clients migrate to the same API.
+3. **Publish.** Only the API can complete the multipart upload. Persist the
+   selected multipart attempt and part manifest before calling S3. On retry
+   after a lost response, verify and reuse any already-completed object at
+   the reserved key; never overwrite it or adopt an unrelated object. Verify
+   the object size and checksum, then commit the photo's object version,
+   consume the reservation, and insert the preview job in one transaction.
+   Until then, there's nothing to list or read. Serialize publication with
+   deletion and expiry in PostgreSQL; a cancelled upload cannot publish.
+4. **Clean up.** In one transaction, hide deleted photos, release quota, and
+   record object cleanup work. Claim jobs with a lease; retry after a worker
+   crash, and publish derived results only if the lease is current and the
+   photo still references the source version. Expiry aborts multipart uploads
+   and reconciles objects from cancelled or interrupted finalization. Never
+   make an object visible solely because it exists in the bucket.
+
+### Rollout and proof
+
+The first executable piece is
+[`001_media.sql`](../cloud/migrations/001_media.sql). From the repository
+root, run `bash cloud/test-reservations.sh` to apply it to a disposable
+PostgreSQL 17 container and check contention, quota, and retries across two
+connections. `reserve_upload` is an internal database operation: the API
+must authorize the owner first and commit the reservation at PostgreSQL's
+default `READ COMMITTED` isolation before signing any S3 requests. The
+live SQLite server does not call it.
+
+1. **First implementation slice:** build gallery creation and one complete
+   reserve–upload–publish–authorized-read flow against real PostgreSQL and S3
+   interfaces. Boot two API processes, swap replicas between upload steps,
+   race two reservations at the quota limit, and retry after object completion
+   but before the metadata commit. Preserve original bytes and private access.
+2. **Complete the cutover surface:** migrate the browser, admin, visibility,
+   deletion, and derived-media work before directing real traffic at it.
+   Run schema migrations as a release job; app startup checks compatibility
+   without scanning or modifying media. Prove a worker crash leaves either
+   retryable work or a committed result, and deletion stays hidden on retry.
+3. **Import, not dual-write:** rehearse from a SQLite snapshot. Freeze the old
+   writer for the final export; import gallery IDs, auth hashes, photo names,
+   and ordering metadata. Compare counts, hashes, and private access before
+   routing traffic. Keep the old deployment intact; once the new system takes
+   writes, switching back requires reconciling those writes, not just DNS.
+4. **Recover both stores:** use PostgreSQL point-in-time recovery and keep
+   referenced S3 versions for at least the database recovery window. Retain
+   copies independently of the live deployment. A restored DB can point to
+   photo versions deleted from the live view, so verify exact versions and
+   checksums before opening traffic. Measure RPO and RTO in an isolated drill.

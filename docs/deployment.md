@@ -2,6 +2,10 @@
 
 See the [configuration reference](configuration.md) for environment variables and [troubleshooting](troubleshooting.md) for common failures.
 
+The [cloud redesign](design.md#cloud-target-replaceable-api-replicas) is not
+a deployment option yet. Do not mount the SQLite data directory into
+multiple replicas.
+
 ## Production (single node, Docker)
 
 `compose.yaml` runs the server and a `backup` sidecar from the same image, both
