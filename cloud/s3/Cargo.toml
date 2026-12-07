@@ -1,0 +1,20 @@
+[package]
+name = "gally-s3"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MIT"
+
+[dependencies]
+anyhow = "1"
+# Use the AWS SDK for SigV4, conditional completion, and streaming versioned reads.
+aws-sdk-s3 = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio", "rustls"] }
+base64 = "0.22"
+sha2 = "0.11"
+uuid = "1"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "time"] }
+
+[profile.dev]
+debug = 0

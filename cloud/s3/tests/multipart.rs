@@ -4,10 +4,13 @@ use std::process::{Command, Output, Stdio};
 use aws_sdk_s3::Client;
 use aws_sdk_s3::config::retry::RetryConfig;
 use aws_sdk_s3::config::{BehaviorVersion, Credentials, Region};
+use aws_sdk_s3::error::{ProvideErrorMetadata, SdkError};
+use aws_sdk_s3::operation::complete_multipart_upload::CompleteMultipartUploadError;
+use aws_sdk_s3::operation::head_object::HeadObjectError;
 use aws_sdk_s3::presigning::PresignedRequest;
 use aws_sdk_s3::types::{BucketVersioningStatus, VersioningConfiguration};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use gally_s3::{PART_SIZE, Part, Store, Upload};
+use gally_s3::{PART_SIZE, Part, Store, Upload, VerifiedObject};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
@@ -327,21 +330,36 @@ async fn retry_rejects_same_size_with_different_checksum() -> anyhow::Result<()>
         .complete(&pending, &[part], checksum)
         .await
         .map(|_| ());
-    assert!(
-        matches!(&result, Err(error) if error.to_string() == MANIFEST_MISMATCH),
-        "retry did not reject the same-size object with a different checksum at manifest verification: {result:?}"
-    );
+    assert_manifest_mismatch(result);
     Ok(())
 }
 
-#[tokio::test]
-#[ignore = "run with the adapter integration suite: cloud/test-s3.sh"]
-async fn retry_rejects_matching_checksum_with_wrong_size() -> anyhow::Result<()> {
-    let size = 4;
+fn assert_manifest_mismatch(result: anyhow::Result<()>) {
+    assert!(
+        matches!(&result, Err(error) if error.chain().any(|cause| cause.to_string() == MANIFEST_MISMATCH)),
+        "expected frozen manifest verification to reject the object: {result:?}"
+    );
+}
+
+fn checksum_head(size: i64, digest: &str, checksum_type: Option<&str>) -> String {
+    let checksum_type = checksum_type
+        .map(|value| format!("x-amz-checksum-type: {value}\r\n"))
+        .unwrap_or_default();
+    format!(
+        "200 OK\r\nContent-Length: {size}\r\nx-amz-checksum-sha256: {digest}\r\n{checksum_type}x-amz-version-id: original\r\n\r\n"
+    )
+}
+
+async fn complete_with_responses(
+    completion_status: &str,
+    completion_code: &str,
+    head: impl FnOnce([u8; 32], i64) -> String,
+) -> anyhow::Result<VerifiedObject> {
+    let size = 32;
     let part = Part {
         number: 1,
         etag: "\"etag\"".into(),
-        sha256: Sha256::digest(b"tail").into(),
+        sha256: Sha256::digest([b'a'; 32]).into(),
     };
     let checksum = Sha256::digest(part.sha256).into();
     let upload = Upload::new(KEY, "finished".into(), size)?;
@@ -353,25 +371,21 @@ async fn retry_rejects_matching_checksum_with_wrong_size() -> anyhow::Result<()>
         ),
         "bucket".into(),
     );
+    let complete = format!("<Error><Code>{completion_code}</Code></Error>");
+    let replies = [
+        (
+            format!("POST /bucket/originals/{KEY}?uploadId=finished "),
+            format!(
+                "{completion_status}\r\nContent-Length: {}\r\n\r\n{complete}",
+                complete.len()
+            ),
+        ),
+        (
+            format!("HEAD /bucket/originals/{KEY} "),
+            head(checksum, size),
+        ),
+    ];
     let server = tokio::spawn(async move {
-        let complete = "<Error><Code>NoSuchUpload</Code></Error>";
-        let replies = [
-            (
-                format!("POST /bucket/originals/{KEY}?uploadId=finished "),
-                format!(
-                    "404 Not Found\r\nContent-Length: {}\r\n\r\n{complete}",
-                    complete.len()
-                ),
-            ),
-            (
-                format!("HEAD /bucket/originals/{KEY} "),
-                format!(
-                    "200 OK\r\nContent-Length: {}\r\nx-amz-checksum-sha256: {}-1\r\nx-amz-version-id: original\r\n\r\n",
-                    size + 1,
-                    STANDARD.encode(checksum)
-                ),
-            ),
-        ];
         for (request, reply) in replies {
             let (socket, _) = listener.accept().await.unwrap();
             let mut socket = BufReader::new(socket);
@@ -398,11 +412,85 @@ async fn retry_rejects_matching_checksum_with_wrong_size() -> anyhow::Result<()>
         }
     });
 
-    let result = store.complete(&upload, &[part], checksum).await;
-    tokio::time::timeout(std::time::Duration::from_secs(2), server).await??;
-    assert!(
-        matches!(result, Err(error) if error.to_string() == MANIFEST_MISMATCH),
-        "retry did not reject the wrong size with a matching checksum at manifest verification"
-    );
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        let result = store.complete(&upload, &[part], checksum).await;
+        server.await?;
+        result
+    })
+    .await?
+}
+
+#[tokio::test]
+#[ignore = "run with the adapter integration suite: cloud/test-s3.sh"]
+async fn retry_rejects_matching_checksum_with_wrong_size() {
+    let result = complete_with_responses("404 Not Found", "NoSuchUpload", |checksum, size| {
+        checksum_head(size + 1, &format!("{}-1", STANDARD.encode(checksum)), None)
+    })
+    .await;
+    assert_manifest_mismatch(result.map(|_| ()));
+}
+
+#[tokio::test]
+#[ignore = "run with the adapter integration suite: cloud/test-s3.sh"]
+async fn retry_requires_a_composite_checksum() -> anyhow::Result<()> {
+    for (kind, suffix, accepted) in [
+        (Some("FULL_OBJECT"), "", false),
+        (Some("FULL_OBJECT"), "-1", false),
+        (None, "", false),
+        (None, "-1", true),
+        (Some("COMPOSITE"), "", true),
+        (Some("COMPOSITE"), "-1", true),
+        (Some("COMPOSITE"), "-2", false),
+    ] {
+        let result = complete_with_responses("404 Not Found", "NoSuchUpload", |checksum, size| {
+            let digest = format!("{}{suffix}", STANDARD.encode(checksum));
+            checksum_head(size, &digest, kind)
+        })
+        .await;
+        if accepted {
+            assert_eq!(result?.version(), "original", "{kind:?}, suffix {suffix:?}");
+        } else {
+            assert_manifest_mismatch(result.map(|_| ()));
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "run with the adapter integration suite: cloud/test-s3.sh"]
+async fn retry_preserves_completion_conflict_when_verification_fails() -> anyhow::Result<()> {
+    let conflict = "ConditionalRequestConflict";
+    for missing in [true, false] {
+        let result = complete_with_responses("409 Conflict", conflict, |checksum, size| {
+            if missing {
+                "404 Not Found\r\nContent-Length: 0\r\n\r\n".into()
+            } else {
+                checksum_head(size + 1, &STANDARD.encode(checksum), Some("COMPOSITE"))
+            }
+        })
+        .await;
+        let error = result
+            .map(|_| ())
+            .expect_err("conflict unexpectedly recovered");
+        let code = error
+            .downcast_ref::<SdkError<CompleteMultipartUploadError>>()
+            .and_then(SdkError::as_service_error)
+            .and_then(ProvideErrorMetadata::code);
+        assert_eq!(code, Some(conflict), "{error:?}");
+        if missing {
+            assert!(
+                error.downcast_ref::<SdkError<HeadObjectError>>().is_some(),
+                "missing fallback HEAD error: {error:?}"
+            );
+        } else {
+            assert_manifest_mismatch(Err(error));
+        }
+    }
+
+    let recovered = complete_with_responses("409 Conflict", conflict, |checksum, size| {
+        checksum_head(size, &STANDARD.encode(checksum), Some("COMPOSITE"))
+    })
+    .await?;
+    assert_eq!(recovered.version(), "original");
     Ok(())
 }
