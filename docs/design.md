@@ -45,9 +45,11 @@ listener. Use no Redis, shared filesystem, or cluster scheduler on top of ECS.
 
 1. **Reserve.** The API authenticates the owner, locks the gallery row in a
    short PostgreSQL transaction, reserves the declared bytes and one photo
-   slot, and records an upload ID and unique object key. Retrying a matching
-   ID returns the same reservation; conflicting metadata is rejected. No
-   network call happens inside the transaction.
+   slot, and records an upload ID and unique object key. Reject sizes above
+   10,000 parts (83,886,080,000 bytes) before reserving quota. Upgrading from
+   `001` retires oversized reservations and releases their quota. A matching
+   retry keeps its reservation unless it was retired; conflicting metadata is
+   rejected. No network call happens inside the transaction.
 2. **Transfer.** The browser uploads parts directly to S3 using short-lived
    signed URLs constrained to the planned part number, size, and checksum.
    The API reports S3's accepted parts on resume; instance memory and local
@@ -61,6 +63,10 @@ listener. Use no Redis, shared filesystem, or cluster scheduler on top of ECS.
    consume the reservation, and insert the preview job in one transaction.
    Until then, there's nothing to list or read. Serialize publication with
    deletion and expiry in PostgreSQL; a cancelled upload cannot publish.
+   If S3 requires a restart after a completion conflict and no object can be
+   recovered, retire the bound attempt in PostgreSQL before reserving a new
+   upload ID and object key. Retirement releases quota and blocks publication
+   from the old ticket while retaining its key and multipart ID for cleanup.
 4. **Clean up.** In one transaction, hide deleted photos, release quota, and
    record object cleanup work. Claim jobs with a lease; retry after a worker
    crash, and publish derived results only if the lease is current and the
@@ -70,14 +76,14 @@ listener. Use no Redis, shared filesystem, or cluster scheduler on top of ECS.
 
 ### Rollout and proof
 
-The first executable piece is
-[`001_media.sql`](../cloud/migrations/001_media.sql). From the repository
-root, run `bash cloud/test-reservations.sh` to apply it to a disposable
-PostgreSQL 17 container and check contention, quota, and retries across two
-connections. `reserve_upload` is an internal database operation: the API
-must authorize the owner first and commit the reservation at PostgreSQL's
-default `READ COMMITTED` isolation before signing any S3 requests. The
-live SQLite server does not call it.
+The cloud database migrations are
+[`001_media.sql`](../cloud/migrations/001_media.sql) and
+[`002_finalize.sql`](../cloud/migrations/002_finalize.sql). Run
+`bash cloud/test-reservations.sh` from the repository root to verify quotas,
+attempt selection, and publication retry after a disconnected transaction
+on disposable PostgreSQL 17. The SQL functions are internal: the API must
+authorize the owner first and commit each phase at `READ COMMITTED` before
+making any S3 requests. The live SQLite server does not call them.
 
 1. **First implementation slice:** build gallery creation and one complete
    reserve–upload–publish–authorized-read flow against real PostgreSQL and S3
