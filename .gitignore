@@ -16,3 +16,4 @@ note.md
 # Added by cargo
 
 /target
+/cloud/s3/target/

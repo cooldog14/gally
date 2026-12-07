@@ -85,6 +85,31 @@ on disposable PostgreSQL 17. The SQL functions are internal: the API must
 authorize the owner first and commit each phase at `READ COMMITTED` before
 making any S3 requests. The live SQLite server does not call them.
 
+The API asks the S3 adapter to create a multipart upload, then calls
+PostgreSQL's `bind_multipart`. Commit that result before signing any parts.
+Use the returned multipart ID; if another replica won the race, abort only
+the newly created attempt that lost. Parts are 8 MiB except for the last,
+which may be shorter. Freeze the ordered ETags and SHA-256 digests from
+S3 before calling Complete with `If-None-Match: *`. On retry, verify the
+object's size, composite SHA-256 and actual version ID at the reserved key
+before publishing. PostgreSQL stores the raw digest of the concatenated
+part digests, not the ETag or full-file SHA-256.
+
+The [Rust S3 adapter](../cloud/s3/src/lib.rs) uses the AWS SDK for request
+signing, conditional completion and streaming version-pinned reads. It takes
+an SDK client configured by its caller and uses `originals/<object UUID>`
+inside a private versioned bucket. The bucket must allow browser PUTs from
+the app origin with `x-amz-checksum-sha256` in its CORS rules; `Content-Length`
+is signed and supplied by the browser from the part body. Allow lifecycle
+aborts for multipart attempts abandoned before they were bound in the DB.
+
+Run `bash cloud/test-s3.sh` for the S3 adapter integration suite. MinIO
+covers signed PUTs, accepted-parts listing, no-overwrite completion,
+lost-completion recovery, and versioned and ranged reads. Controlled S3
+responses cover checksum types, a matching checksum with the wrong size,
+and completion conflicts. The suite does not test browser CORS, live AWS
+IAM, or HTTP replica failover.
+
 1. **First implementation slice:** build gallery creation and one complete
    reserve–upload–publish–authorized-read flow against real PostgreSQL and S3
    interfaces. Boot two API processes, swap replicas between upload steps,
