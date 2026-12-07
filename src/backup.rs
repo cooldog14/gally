@@ -78,9 +78,22 @@ fn create_parent(dir: &Path) -> anyhow::Result<()> {
     sync_dir(parent)
 }
 
+fn library_id(db: &Connection) -> rusqlite::Result<String> {
+    db.query_row(
+        "SELECT id FROM gally_library WHERE singleton = 1",
+        [],
+        |row| row.get(0),
+    )
+}
+
+struct Destination {
+    dir: File,
+    library_id: Option<String>,
+}
+
 /// Keep an open handle to the verified directory so only that version can be
 /// cleaned up after exchange. An empty directory is also a valid first target.
-fn open_destination(dest: &Path) -> anyhow::Result<Option<File>> {
+fn open_destination(dest: &Path) -> anyhow::Result<Option<Destination>> {
     let Some(md) = entry(dest)? else {
         return Ok(None);
     };
@@ -111,7 +124,7 @@ fn open_destination(dest: &Path) -> anyhow::Result<Option<File>> {
         db == photos,
         "backup destination is not a complete Gally snapshot"
     );
-    if db {
+    let library_id = if db {
         // Immutable open cannot create journals or shared-memory files in the old snapshot.
         let path = dest.join("galleries.db");
         let mut uri = String::from("file:");
@@ -124,18 +137,23 @@ fn open_destination(dest: &Path) -> anyhow::Result<Option<File>> {
             }
         }
         uri.push_str("?immutable=1");
-        let check = || -> anyhow::Result<()> {
+        let check = || -> anyhow::Result<Connection> {
             let db = Connection::open_with_flags(
                 uri,
                 OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
             )?;
             db.prepare("SELECT slug, key_hash, created, bytes, photos FROM galleries LIMIT 0")?;
             db.prepare("SELECT slug, name, size, created FROM photos LIMIT 0")?;
-            Ok(())
+            Ok(db)
         };
-        check().context("backup destination is not a Gally snapshot")?;
-    }
-    Ok(Some(dir))
+        let db = check().context("backup destination is not a Gally snapshot")?;
+        Some(library_id(&db).context(
+            "cannot verify existing snapshot's library identity; keep it and use a fresh destination",
+        )?)
+    } else {
+        None
+    };
+    Ok(Some(Destination { dir, library_id }))
 }
 
 /// The source can vanish during a live delete. Other failures must not be
@@ -187,6 +205,7 @@ fn build_snapshot(
     src: &Connection,
     source_photos: &Path,
     stage: &Path,
+    previous_library_id: Option<&str>,
 ) -> anyhow::Result<(usize, usize)> {
     let snapshot = stage.join("galleries.db");
     src.execute(
@@ -220,6 +239,12 @@ fn build_snapshot(
     ensure!(
         version >= 1,
         "live database startup recount not finished; start Gally and retry"
+    );
+    let id =
+        library_id(&db).context("live database has no library identity; start Gally and retry")?;
+    ensure!(
+        previous_library_id.is_none_or(|previous| previous == id),
+        "refusing to replace a snapshot from a different library; check GALLY_ROOT"
     );
     if !db.query_row("SELECT EXISTS(SELECT 1 FROM galleries)", [], |r| {
         r.get::<_, bool>(0)
@@ -475,7 +500,8 @@ pub fn run(root: &Path, dest: &Path) -> anyhow::Result<()> {
         .context("create private backup stage")?;
 
     let publish = || -> anyhow::Result<_> {
-        let counts = build_snapshot(&src, &live_photos, &stage)?;
+        let previous_library_id = old.as_ref().and_then(|old| old.library_id.as_deref());
+        let counts = build_snapshot(&src, &live_photos, &stage, previous_library_id)?;
         // A replaced photo tree would read from a different source than inspected.
         #[cfg(unix)]
         ensure!(
@@ -484,7 +510,13 @@ pub fn run(root: &Path, dest: &Path) -> anyhow::Result<()> {
         );
         sync_dir(parent)?;
         if let Some(old) = &old {
-            exchange(&stage, &dest, old)?;
+            if old.library_id.is_some() {
+                exchange(&stage, &dest, &old.dir)?;
+            } else {
+                // A plain rename can replace an empty directory, not a snapshot
+                // another first backup may have published since validation.
+                fs::rename(&stage, &dest).context("publish backup into empty destination")?;
+            }
         } else {
             ensure!(
                 entry(&dest)?.is_none(),
@@ -513,8 +545,8 @@ pub fn run(root: &Path, dest: &Path) -> anyhow::Result<()> {
         )
     })?;
     #[cfg(target_os = "linux")]
-    if let Some(old) = old {
-        if same_directory(&stage, &old).unwrap_or(false) {
+    if let Some(old) = old.filter(|old| old.library_id.is_some()) {
+        if same_directory(&stage, &old.dir).unwrap_or(false) {
             cleanup(&stage);
         } else {
             eprintln!(
@@ -648,6 +680,51 @@ mod tests {
         let snapshot = open(&dest.join("galleries.db")).unwrap();
         assert_eq!(snapshot.photo_size(&slug, &name).unwrap(), Some(5));
         assert_eq!(fs::read(dest.join("photos").join(name)).unwrap(), b"bytes");
+    }
+
+    #[test]
+    fn backup_preserves_last_snapshot_on_library_mismatch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        let photos = root.join("photos");
+        fs::create_dir_all(&photos).unwrap();
+        let mut db = crate::db::open(&root.join("galleries.db")).unwrap();
+        let slug = db.get_or_create_gallery("backup-identity-key").unwrap();
+        let name = format!("{slug}_{}_one.jpg", "b".repeat(32));
+        fs::write(photos.join(&name), b"original").unwrap();
+        db.add_upload(&slug, &name, 8, 1).unwrap().unwrap();
+        crate::db::backfill_exif(&mut db, &photos).unwrap();
+
+        let dest = tmp.path().join("current");
+        fs::create_dir(&dest).unwrap();
+        run(&root, &dest).unwrap();
+        let snapshot_path = dest.join("galleries.db");
+        let previous = fs::read(&snapshot_path).unwrap();
+
+        let fresh = tmp.path().join("fresh");
+        fs::create_dir_all(fresh.join("photos")).unwrap();
+        let mut fresh_db = crate::db::open(&fresh.join("galleries.db")).unwrap();
+        crate::db::backfill_exif(&mut fresh_db, &fresh.join("photos")).unwrap();
+        let err = run(&fresh, &dest).unwrap_err();
+        assert!(err.to_string().contains("different library"), "{err:#}");
+        assert_eq!(fs::read(&snapshot_path).unwrap(), previous);
+
+        // Simulate a snapshot from before library identities were added.
+        Connection::open(&snapshot_path)
+            .unwrap()
+            .execute("DROP TABLE gally_library", [])
+            .unwrap();
+        let legacy = fs::read(&snapshot_path).unwrap();
+        let err = run(&root, &dest).unwrap_err();
+        assert!(
+            err.to_string().contains("use a fresh destination"),
+            "{err:#}"
+        );
+        assert_eq!(fs::read(&snapshot_path).unwrap(), legacy);
+        assert_eq!(
+            fs::read(dest.join("photos").join(name)).unwrap(),
+            b"original"
+        );
     }
 
     #[test]

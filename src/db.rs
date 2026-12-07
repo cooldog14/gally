@@ -67,7 +67,10 @@ const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS galleries(slug TEXT PRIMARY KEY, key_hash BLOB NOT NULL, created INTEGER NOT NULL, pass_hash BLOB, public INTEGER NOT NULL DEFAULT 0, bytes INTEGER NOT NULL DEFAULT 0, photos INTEGER NOT NULL DEFAULT 0, token_version INTEGER NOT NULL DEFAULT 0, ever_stored INTEGER);
     CREATE INDEX IF NOT EXISTS idx_galleries_key ON galleries(key_hash);
     CREATE TABLE IF NOT EXISTS photos(slug TEXT NOT NULL, name TEXT NOT NULL, size INTEGER NOT NULL, created INTEGER NOT NULL, PRIMARY KEY(slug, name));
-    CREATE INDEX IF NOT EXISTS idx_photos_list ON photos(slug, created DESC, name DESC);";
+    CREATE INDEX IF NOT EXISTS idx_photos_list ON photos(slug, created DESC, name DESC);
+    CREATE TABLE IF NOT EXISTS gally_library(singleton INTEGER PRIMARY KEY CHECK(singleton = 1), id TEXT NOT NULL);
+    INSERT OR IGNORE INTO gally_library(singleton, id)
+        SELECT 1, lower(hex(randomblob(16))) WHERE NOT EXISTS (SELECT 1 FROM gally_library);";
 
 /// Open (creating parent dirs as needed) and initialize the DB.
 pub fn open(path: &Path) -> rusqlite::Result<Connection> {

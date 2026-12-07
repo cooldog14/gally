@@ -179,6 +179,32 @@ archive the old directory, and use `--backup` to write a fresh unused
 sibling. After verifying that sibling, point the sidecar and off-host copy
 at the new path explicitly.
 
+### First backup after the library identity upgrade
+
+The app assigns a permanent ID to its SQLite database on startup. The ID
+travels with the snapshot and is kept on restore. A backup refuses to replace
+`current` if its ID is missing or different. Matching IDs do not prove which
+copy is newer; a restore uses a separate backup volume.
+
+If the existing snapshot has no ID, first verify that the upgraded app is
+using the intended data volume and can open a known original. Then set the
+legacy snapshot aside without deleting it, and start the sidecar to write a
+new `current`:
+
+```sh
+docker compose stop backup &&
+docker compose run --rm -T --no-deps --entrypoint /bin/sh backup -ec '
+  archive=$(mktemp -d /backups/.pre-library-id.XXXXXX)
+  mv /backups/current "$archive/current"
+  printf "Previous snapshot kept at %s/current\n" "$archive"
+' &&
+docker compose up -d --no-deps backup
+```
+
+Verify the new `current` before retiring the archived copy. If an existing
+snapshot has a different ID, check the data volume and restore source before
+moving anything.
+
 **Retention:** `current` is a single snapshot; the app keeps no history. Add
 retention in the off-host tool, for example `restic forget --keep-daily 7
 --keep-weekly 4` after its backup.
@@ -189,15 +215,22 @@ Stop only the sidecar while reading `current`, so the archive cannot span
 two different snapshots:
 
 ```sh
-umask 077
-work=$(mktemp -d)
-archive_status=0
-docker compose stop backup
-docker compose run --rm -T --no-deps --entrypoint tar backup \
-  -C /backups/current -cf - galleries.db photos > "$work/gally.tar" || archive_status=$?
-docker compose start backup
-test "$archive_status" -eq 0
-# Copy "$work/gally.tar" off-host only after this test passed.
+(
+  set -e
+  umask 077
+  work=$(mktemp -d)
+  (
+    trap 'docker compose start backup' EXIT
+    trap 'exit 129' HUP
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    docker compose stop backup
+    docker compose run --rm -T --no-deps --entrypoint tar backup \
+      -C /backups/current -cf - galleries.db photos > "$work/gally.tar.partial"
+  )
+  mv "$work/gally.tar.partial" "$work/gally.tar"
+  printf 'Archive to copy off-host: %s/gally.tar\n' "$work"
+)
 ```
 
 ### Restore drill
@@ -221,8 +254,13 @@ restore_drill() {
   test -z "$drill"
   test -f "$1"
   restore_volume="gally-restore-${work##*.}-$2"
+  restore_backup_volume="$restore_volume-backups"
   if docker volume inspect "$restore_volume" >/dev/null 2>&1; then
     echo "Restore volume already exists; choose a fresh name" >&2
+    exit 1
+  fi
+  if docker volume inspect "$restore_backup_volume" >/dev/null 2>&1; then
+    echo "Restore backup volume already exists; choose a fresh name" >&2
     exit 1
   fi
   docker volume create "$restore_volume"
@@ -246,6 +284,8 @@ volumes:
   data:
     external: true
     name: $restore_volume
+  backups:
+    name: $restore_backup_volume
 EOF
   )
   drill=$(docker compose -f compose.yaml -f "$override" run --rm -d --no-deps \
@@ -354,7 +394,12 @@ test -z "$drill"
 docker compose -f compose.yaml -f "$override" up -d --no-build --no-deps gally
 ```
 
-Verify the recovered server and a known original before starting the sidecar:
+Verify the recovered server and a known original before starting the sidecar.
+Use the same restore override: it gives the recovered sidecar a separate
+backup volume, so it cannot replace `current` on the former volume even if
+both copies have the same library ID. Keep the former backup volume and
+point off-host copies at the recovered backup volume after verifying its
+first snapshot.
 
 ```sh
 docker compose -f compose.yaml -f "$override" up -d --no-build --no-deps backup
