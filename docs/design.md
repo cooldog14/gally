@@ -29,7 +29,7 @@ sessions, shared mounts, duplicate photos, or lost quota reservations.
 | Rust API | Auth, listings, upload tickets, authorized media reads; no durable local state | Two ECS Fargate tasks behind an ALB, one task per availability zone at minimum |
 | Metadata | Galleries, visibility, hashes, photo references, upload reservations, admin sessions, credential limits, job records | RDS PostgreSQL; Multi-AZ for an availability claim |
 | Media | Immutable original bytes and replaceable previews; no public reads | Private versioned S3; separate IAM permissions for API, worker, and backup |
-| Background jobs | Previews, EXIF extraction, expired uploads, physical object cleanup | Scheduled bounded Lambda batches, claiming work in PostgreSQL |
+| Background jobs | Previews, expired uploads, physical object cleanup | Scheduled bounded Lambda batches, claiming work in PostgreSQL |
 
 Keep PostgreSQL authoritative for access and visibility. Stream authorized
 reads from the bucket through the API, preserving range requests and private
@@ -59,20 +59,34 @@ listener. Use no Redis, shared filesystem, or cluster scheduler on top of ECS.
    selected multipart attempt and part manifest before calling S3. On retry
    after a lost response, verify and reuse any already-completed object at
    the reserved key; never overwrite it or adopt an unrelated object. Verify
-   the object size and checksum, then commit the photo's object version,
-   consume the reservation, and insert the preview job in one transaction.
+   the object size and checksum. For originals up to 16 MiB, read the
+   verified version and extract EXIF capture time before publishing. Pass
+   that timestamp in Unix milliseconds, or use publication time if no
+   capture time is available. Commit the photo's object version and final
+   listing timestamp, consume the reservation, and insert the preview job
+   in one transaction. Preview work never changes the listing timestamp.
    Until then, there's nothing to list or read. Serialize publication with
    deletion and expiry in PostgreSQL; a cancelled upload cannot publish.
-   If S3 requires a restart after a completion conflict and no object can be
-   recovered, retire the bound attempt in PostgreSQL before reserving a new
-   upload ID and object key. Retirement releases quota and blocks publication
-   from the old ticket while retaining its key and multipart ID for cleanup.
+   A missing multipart ID on S3 resume, a rejected frozen part, or a
+   conditional completion conflict can require a new attempt. Check for a
+   completed object before restarting: recover it only if verified against
+   the frozen manifest, and restart only if S3 confirms absence. Treat a
+   delete marker or a denied or failed metadata lookup as unresolved, not as
+   absence. The API role needs permission to distinguish missing objects
+   from denied reads (`s3:ListBucket` as well as the object read permissions).
+   On restart, retire the observed attempt in PostgreSQL before reserving
+   a new upload ID and key. Retirement releases quota and blocks
+   publication while keeping the old key and multipart ID for cleanup.
 4. **Clean up.** In one transaction, hide deleted photos, release quota, and
    record object cleanup work. Claim jobs with a lease; retry after a worker
    crash, and publish derived results only if the lease is current and the
-   photo still references the source version. Expiry aborts multipart uploads
-   and reconciles objects from cancelled or interrupted finalization. Never
-   make an object visible solely because it exists in the bucket.
+   photo still references the source version. Expiry can also retire an
+   unbound reservation by matching a null multipart ID under the gallery
+   lock. If binding wins first, expiry must re-read the reservation before
+   aborting the bound attempt. Keep the cleanup job open until the adapter
+   verifies that no parts remain; retry the abort if parts remain or the
+   check fails. Reconcile objects from cancelled or interrupted finalization;
+   never publish an object just because it exists in the bucket.
 
 ### Rollout and proof
 
@@ -90,25 +104,36 @@ PostgreSQL's `bind_multipart`. Commit that result before signing any parts.
 Use the returned multipart ID; if another replica won the race, abort only
 the newly created attempt that lost. Parts are 8 MiB except for the last,
 which may be shorter. Freeze the ordered ETags and SHA-256 digests from
-S3 before calling Complete with `If-None-Match: *`. On retry, verify the
-object's size, composite SHA-256 and actual version ID at the reserved key
-before publishing. PostgreSQL stores the raw digest of the concatenated
-part digests, not the ETag or full-file SHA-256.
+S3 before calling Complete with `If-None-Match: *`. Recover completed
+uploads using the frozen digest and the verified object's size and actual
+version ID at the reserved key. PostgreSQL stores the raw digest of the
+concatenated part digests, not the ETag or full-file SHA-256.
+Use `Store::resume` with the stored digest if the manifest is frozen.
+`ResumeOutcome::Parts` lists S3's accepted parts; `Recovered` and
+`CompleteOutcome::Verified` give a verified version to publish. If parts
+are still listed for a frozen manifest, retry Complete with the stored
+parts, not a fresh manifest or new signed URLs. Only an explicit
+`Restart` outcome permits retiring that failed attempt; other
+errors leave the reservation unchanged for retry or investigation.
+Call `publish_upload` with the verified metadata and the nullable capture
+timestamp as its final argument. A successful publication retry returns
+the same name without changing the timestamp.
 
 The [Rust S3 adapter](../cloud/s3/src/lib.rs) uses the AWS SDK for request
 signing, conditional completion and streaming version-pinned reads. It takes
 an SDK client configured by its caller and uses `originals/<object UUID>`
 inside a private versioned bucket. The bucket must allow browser PUTs from
 the app origin with `x-amz-checksum-sha256` in its CORS rules; `Content-Length`
-is signed and supplied by the browser from the part body. Allow lifecycle
-aborts for multipart attempts abandoned before they were bound in the DB.
+is signed and supplied by the browser from the part body. Configure S3
+lifecycle aborts as a backstop, not as quota cleanup: the rule applies by
+age even to uploads already bound in PostgreSQL.
 
-Run `bash cloud/test-s3.sh` for the S3 adapter integration suite. MinIO
-covers signed PUTs, accepted-parts listing, no-overwrite completion,
-lost-completion recovery, and versioned and ranged reads. Controlled S3
-responses cover checksum types, a matching checksum with the wrong size,
-and completion conflicts. The suite does not test browser CORS, live AWS
-IAM, or HTTP replica failover.
+CI runs the PostgreSQL and S3 integration scripts. MinIO covers signed
+PUTs, accepted-parts listing, no-overwrite completion, lost-completion
+recovery, and versioned and ranged reads. Controlled S3 responses cover
+checksum and size verification and whether a failed attempt can safely
+restart. The suite does not test browser CORS, live AWS IAM, or HTTP
+replica failover.
 
 1. **First implementation slice:** build gallery creation and one complete
    reserve–upload–publish–authorized-read flow against real PostgreSQL and S3

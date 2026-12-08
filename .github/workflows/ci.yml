@@ -22,6 +22,17 @@ jobs:
       - run: cargo test
       - run: cargo build --release
 
+  cloud:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: cloud/s3
+      - run: bash cloud/test-reservations.sh
+      - run: bash cloud/test-s3.sh
+
   docker:
     needs: test
     runs-on: ubuntu-latest
