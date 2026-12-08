@@ -2,8 +2,9 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use aws_sdk_s3::Client;
+use aws_sdk_s3::error::{ProvideErrorMetadata, SdkError};
 use aws_sdk_s3::operation::get_object::GetObjectOutput;
-use aws_sdk_s3::operation::head_object::HeadObjectOutput;
+use aws_sdk_s3::operation::head_object::{HeadObjectError, HeadObjectOutput};
 use aws_sdk_s3::presigning::{PresignedRequest, PresigningConfig};
 use aws_sdk_s3::types::{
     ChecksumAlgorithm, ChecksumMode, ChecksumType, CompletedMultipartUpload, CompletedPart,
@@ -47,13 +48,28 @@ impl Upload {
     }
 }
 
+#[derive(Debug)]
 pub struct Part {
     pub number: i32,
     pub etag: String,
     pub sha256: [u8; 32],
 }
 
+#[derive(Debug)]
+pub enum ResumeOutcome {
+    Parts(Vec<Part>),
+    Recovered(VerifiedObject),
+    Restart,
+}
+
+#[derive(Debug)]
+pub enum CompleteOutcome {
+    Verified(VerifiedObject),
+    Restart,
+}
+
 // Only a successful metadata verification constructs this receipt.
+#[derive(Debug)]
 pub struct VerifiedObject {
     key: Uuid,
     version: String,
@@ -121,6 +137,14 @@ fn verify_object(
     })
 }
 
+fn object_missing(error: &SdkError<HeadObjectError>) -> bool {
+    error.as_service_error().is_some()
+        && error.raw_response().is_some_and(|response| {
+            response.status().as_u16() == 404
+                && response.headers().get("x-amz-delete-marker") != Some("true")
+        })
+}
+
 impl Store {
     pub fn new(client: Client, bucket: String) -> Self {
         Self { client, bucket }
@@ -146,12 +170,14 @@ impl Store {
             .to_owned())
     }
 
+    /// Retry cleanup on error; an accepted abort alone does not free in-flight parts.
     pub async fn abort(&self, key: Uuid, id: &str) -> Result<()> {
+        let key = object_key(key);
         if let Err(error) = self
             .client
             .abort_multipart_upload()
             .bucket(&self.bucket)
-            .key(object_key(key))
+            .key(&key)
             .upload_id(id)
             .send()
             .await
@@ -163,7 +189,33 @@ impl Store {
                 return Err(error).context("abort S3 multipart upload");
             }
         }
-        Ok(())
+        match self
+            .client
+            .list_parts()
+            .bucket(&self.bucket)
+            .key(&key)
+            .upload_id(id)
+            .max_parts(1)
+            .send()
+            .await
+        {
+            Ok(page) => {
+                ensure!(
+                    page.parts().is_empty() && page.is_truncated() != Some(true),
+                    "S3 multipart parts remain after abort; retry cleanup"
+                );
+                Ok(())
+            }
+            Err(error)
+                if error
+                    .as_service_error()
+                    .and_then(ProvideErrorMetadata::code)
+                    == Some("NoSuchUpload") =>
+            {
+                Ok(())
+            }
+            Err(error) => Err(error).context("verify S3 multipart cleanup"),
+        }
     }
 
     /// Send each signed header with the PUT. In browsers the body supplies
@@ -188,19 +240,53 @@ impl Store {
             .context("sign S3 upload part")
     }
 
-    /// S3's accepted parts are authoritative, including when a PUT lost its response.
-    pub async fn list_parts(&self, upload: &Upload) -> Result<Vec<Part>> {
+    /// Return the accepted parts, even if a PUT lost its response. If the upload
+    /// is gone, recover only against the frozen digest or restart after HEAD 404.
+    pub async fn resume(
+        &self,
+        upload: &Upload,
+        frozen_checksum: Option<[u8; 32]>,
+    ) -> Result<ResumeOutcome> {
+        let key = object_key(upload.key);
         let mut pages = self
             .client
             .list_parts()
             .bucket(&self.bucket)
-            .key(object_key(upload.key))
+            .key(&key)
             .upload_id(&upload.id)
             .into_paginator()
             .send();
         let mut parts: Vec<Part> = Vec::new();
         while let Some(page) = pages.next().await {
-            for part in page.context("list S3 upload parts")?.parts() {
+            let page = match page {
+                Err(error)
+                    if error
+                        .as_service_error()
+                        .and_then(ProvideErrorMetadata::code)
+                        == Some("NoSuchUpload") =>
+                {
+                    let head = self
+                        .head_object(&key, None, frozen_checksum.is_some())
+                        .await;
+                    if head.as_ref().err().is_some_and(object_missing) {
+                        return Ok(ResumeOutcome::Restart);
+                    }
+                    return head
+                        .context("read completed S3 object metadata")
+                        .and_then(|object| {
+                            let checksum = frozen_checksum
+                                .context("S3 object exists without a frozen manifest")?;
+                            verify_object(upload, checksum, object).map(ResumeOutcome::Recovered)
+                        })
+                        .map_err(|verification| {
+                            verification.context(error).context(
+                                "multipart upload missing and existing S3 object could not be verified",
+                            )
+                        });
+                }
+                page => page.context("list S3 upload parts")?,
+            };
+            for part in page.parts() {
                 let number = part.part_number().context("missing S3 part number")?;
                 ensure!(
                     part.size() == Some(upload.part_length(number)?),
@@ -229,19 +315,19 @@ impl Store {
                 });
             }
         }
-        Ok(parts)
+        Ok(ResumeOutcome::Parts(parts))
     }
 
     /// `parts` and `frozen_checksum` are the committed PostgreSQL manifest.
-    /// A retry after Complete succeeded can verify the existing object even if
-    /// S3 no longer recognizes the multipart ID.
-    /// If both Complete and verification fail, the error retains the Complete SDK error for downcasting.
+    /// A retry can verify an existing object even if the multipart ID is gone.
+    /// Only InvalidPart, NoSuchUpload, and ConditionalRequestConflict followed by
+    /// HEAD 404 authorize a restart. Uncertain errors retain the Complete SDK error.
     pub async fn complete(
         &self,
         upload: &Upload,
         parts: &[Part],
         frozen_checksum: [u8; 32],
-    ) -> Result<VerifiedObject> {
+    ) -> Result<CompleteOutcome> {
         ensure!(
             parts.len() == upload.part_count() as usize,
             "incomplete multipart manifest"
@@ -287,26 +373,48 @@ impl Store {
             .as_ref()
             .ok()
             .and_then(|response| response.version_id());
-        let verified = self
-            .client
-            .head_object()
-            .bucket(&self.bucket)
-            .key(key)
-            .set_version_id(version.map(str::to_owned))
-            .checksum_mode(ChecksumMode::Enabled)
-            .send()
-            .await
+        let head = self.head_object(&key, version, true).await;
+        if head.as_ref().err().is_some_and(object_missing)
+            && matches!(
+                completion
+                    .as_ref()
+                    .err()
+                    .and_then(SdkError::as_service_error)
+                    .and_then(ProvideErrorMetadata::code),
+                Some("InvalidPart" | "NoSuchUpload" | "ConditionalRequestConflict")
+            )
+        {
+            return Ok(CompleteOutcome::Restart);
+        }
+        let verified = head
             .context("read completed S3 object metadata")
             .and_then(|object| verify_object(upload, frozen_checksum, object));
         match (verified, completion) {
             (Err(verification), Err(completion)) => Err(verification.context(completion).context(
                 "multipart completion failed and existing S3 object could not be verified",
             )),
-            (verified, _) => verified,
+            (verified, _) => verified.map(CompleteOutcome::Verified),
         }
     }
 
-    /// Call only after authorizing a read of the committed PostgreSQL photo.
+    async fn head_object(
+        &self,
+        key: &str,
+        version: Option<&str>,
+        checksum: bool,
+    ) -> std::result::Result<HeadObjectOutput, SdkError<HeadObjectError>> {
+        self.client
+            .head_object()
+            .bucket(&self.bucket)
+            .key(key)
+            .set_version_id(version.map(str::to_owned))
+            .set_checksum_mode(checksum.then_some(ChecksumMode::Enabled))
+            .send()
+            .await
+    }
+
+    /// Internal pre-publication work (e.g. EXIF) may read the exact verified version.
+    /// External media reads require authorization of the committed PostgreSQL photo.
     pub async fn get(
         &self,
         key: Uuid,

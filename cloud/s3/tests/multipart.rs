@@ -7,10 +7,11 @@ use aws_sdk_s3::config::{BehaviorVersion, Credentials, Region};
 use aws_sdk_s3::error::{ProvideErrorMetadata, SdkError};
 use aws_sdk_s3::operation::complete_multipart_upload::CompleteMultipartUploadError;
 use aws_sdk_s3::operation::head_object::HeadObjectError;
+use aws_sdk_s3::operation::list_parts::ListPartsError;
 use aws_sdk_s3::presigning::PresignedRequest;
 use aws_sdk_s3::types::{BucketVersioningStatus, VersioningConfiguration};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use gally_s3::{PART_SIZE, Part, Store, Upload, VerifiedObject};
+use gally_s3::{CompleteOutcome, PART_SIZE, Part, ResumeOutcome, Store, Upload, VerifiedObject};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
@@ -18,6 +19,13 @@ use uuid::Uuid;
 
 const KEY: Uuid = Uuid::from_u128(1);
 const MANIFEST_MISMATCH: &str = "S3 object does not match frozen manifest";
+const HEAD_MISSING: &str = "404 Not Found\r\nContent-Length: 0\r\n\r\n";
+const HEAD_UNCERTAIN: [&str; 4] = [
+    "404 Not Found\r\nx-amz-delete-marker: true\r\nContent-Length: 0\r\n\r\n",
+    "403 Forbidden\r\nContent-Length: 0\r\n\r\n",
+    "503 Service Unavailable\r\nContent-Length: 0\r\n\r\n",
+    "",
+];
 
 fn put(request: &PresignedRequest, bytes: &[u8], checksum: Option<&str>) -> Output {
     let mut curl = Command::new("curl");
@@ -145,6 +153,13 @@ async fn stage(store: &Store, bytes: &[u8]) -> anyhow::Result<(Upload, [Part; 1]
     Ok((upload, [part], checksum))
 }
 
+fn verified(outcome: CompleteOutcome) -> VerifiedObject {
+    let CompleteOutcome::Verified(object) = outcome else {
+        panic!("expected verified object, got {outcome:?}");
+    };
+    object
+}
+
 #[tokio::test]
 #[ignore = "requires MinIO; use cloud/test-s3.sh"]
 async fn signed_part_binds_size() -> anyhow::Result<()> {
@@ -204,13 +219,21 @@ async fn multipart_survives_lost_completion() -> anyhow::Result<()> {
     let id = first.start(KEY, file_size).await?;
     let losing_id = first.start(KEY, file_size).await?;
     first.abort(KEY, &losing_id).await?;
+    let losing_upload = Upload::new(KEY, losing_id, file_size)?;
+    assert!(matches!(
+        first.resume(&losing_upload, None).await?,
+        ResumeOutcome::Restart
+    ));
     let upload = Upload::new(KEY, id, file_size)?;
     let prefix = vec![b'a'; PART_SIZE as usize];
     let tail = b"tail";
     let tail_part = upload_part(&first, &upload, 2, tail).await?;
     let prefix_part = upload_part(&first, &upload, 1, &prefix).await?;
     let second = Store::new(client.clone(), bucket.into());
-    let parts = second.list_parts(&upload).await?;
+    let outcome = second.resume(&upload, None).await?;
+    let ResumeOutcome::Parts(parts) = outcome else {
+        panic!("expected accepted parts, got {outcome:?}");
+    };
     assert_eq!(
         parts
             .iter()
@@ -226,11 +249,11 @@ async fn multipart_survives_lost_completion() -> anyhow::Result<()> {
     digest.update(prefix_part.sha256);
     digest.update(tail_part.sha256);
     let checksum = digest.finalize().into();
-    let initial = first.complete(&upload, &parts, checksum).await?;
+    let initial = verified(first.complete(&upload, &parts, checksum).await?);
 
     // A new adapter has no completion receipt, only the upload and frozen manifest.
     let second = Store::new(client.clone(), bucket.into());
-    let recovered = second.complete(&upload, &parts, checksum).await?;
+    let recovered = verified(second.complete(&upload, &parts, checksum).await?);
     assert_eq!(recovered.key(), KEY);
     assert_eq!(
         recovered.version(),
@@ -239,6 +262,15 @@ async fn multipart_survives_lost_completion() -> anyhow::Result<()> {
     );
     assert_eq!(recovered.size(), file_size);
     assert_eq!(recovered.composite_sha256(), &checksum);
+    let outcome = second.resume(&upload, Some(checksum)).await?;
+    let ResumeOutcome::Recovered(resumed) = outcome else {
+        panic!("expected the verified object, got {outcome:?}");
+    };
+    assert_eq!(resumed.version(), recovered.version());
+    assert!(
+        second.resume(&upload, None).await.is_err(),
+        "an existing object must not be trusted or replaced without a frozen manifest"
+    );
     let newer = client
         .put_object()
         .bucket(bucket)
@@ -282,7 +314,7 @@ async fn completion_does_not_overwrite_current_object() -> anyhow::Result<()> {
     let client = versioned_bucket(bucket).await?;
     let store = Store::new(client.clone(), bucket.into());
     let (original, parts, checksum) = stage(&store, b"tail").await?;
-    let initial = store.complete(&original, &parts, checksum).await?;
+    let initial = verified(store.complete(&original, &parts, checksum).await?);
     let (replacement, parts, checksum) = stage(&store, b"bait").await?;
     let result = store.complete(&replacement, &parts, checksum).await;
 
@@ -313,6 +345,20 @@ async fn completion_does_not_overwrite_current_object() -> anyhow::Result<()> {
 
 #[tokio::test]
 #[ignore = "requires MinIO; use cloud/test-s3.sh"]
+async fn replaced_part_requires_restart_after_freeze() -> anyhow::Result<()> {
+    let bucket = "gally-replaced-frozen-part";
+    let store = Store::new(versioned_bucket(bucket).await?, bucket.into());
+    let (upload, parts, checksum) = stage(&store, b"tail").await?;
+    upload_part(&store, &upload, 1, b"bait").await?;
+    assert!(matches!(
+        store.complete(&upload, &parts, checksum).await?,
+        CompleteOutcome::Restart
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires MinIO; use cloud/test-s3.sh"]
 async fn retry_rejects_same_size_with_different_checksum() -> anyhow::Result<()> {
     let bucket = "gally-retry-checksum";
     let client = versioned_bucket(bucket).await?;
@@ -323,7 +369,7 @@ async fn retry_rejects_same_size_with_different_checksum() -> anyhow::Result<()>
     let checksum = Sha256::digest(part.sha256).into();
     first.abort(KEY, &id).await?;
     let (other, other_parts, other_checksum) = stage(&first, b"bait").await?;
-    first.complete(&other, &other_parts, other_checksum).await?;
+    verified(first.complete(&other, &other_parts, other_checksum).await?);
 
     let fresh = Store::new(client, bucket.into());
     let result = fresh
@@ -331,6 +377,7 @@ async fn retry_rejects_same_size_with_different_checksum() -> anyhow::Result<()>
         .await
         .map(|_| ());
     assert_manifest_mismatch(result);
+    assert_manifest_mismatch(fresh.resume(&pending, Some(checksum)).await.map(|_| ()));
     Ok(())
 }
 
@@ -350,19 +397,10 @@ fn checksum_head(size: i64, digest: &str, checksum_type: Option<&str>) -> String
     )
 }
 
-async fn complete_with_responses(
-    completion_status: &str,
-    completion_code: &str,
-    head: impl FnOnce([u8; 32], i64) -> String,
-) -> anyhow::Result<VerifiedObject> {
-    let size = 32;
-    let part = Part {
-        number: 1,
-        etag: "\"etag\"".into(),
-        sha256: Sha256::digest([b'a'; 32]).into(),
-    };
-    let checksum = Sha256::digest(part.sha256).into();
-    let upload = Upload::new(KEY, "finished".into(), size)?;
+async fn with_responses<T>(
+    replies: [(String, String); 2],
+    run: impl AsyncFnOnce(Store) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let store = Store::new(
         client(
@@ -371,20 +409,7 @@ async fn complete_with_responses(
         ),
         "bucket".into(),
     );
-    let complete = format!("<Error><Code>{completion_code}</Code></Error>");
-    let replies = [
-        (
-            format!("POST /bucket/originals/{KEY}?uploadId=finished "),
-            format!(
-                "{completion_status}\r\nContent-Length: {}\r\n\r\n{complete}",
-                complete.len()
-            ),
-        ),
-        (
-            format!("HEAD /bucket/originals/{KEY} "),
-            head(checksum, size),
-        ),
-    ];
+
     let server = tokio::spawn(async move {
         for (request, reply) in replies {
             let (socket, _) = listener.accept().await.unwrap();
@@ -404,6 +429,9 @@ async fn complete_with_responses(
                 }
             }
             socket.read_exact(&mut vec![0; length]).await.unwrap();
+            if reply.is_empty() {
+                continue;
+            }
             let (status, rest) = reply.split_once("\r\n").unwrap();
             socket
                 .write_all(format!("HTTP/1.1 {status}\r\nConnection: close\r\n{rest}").as_bytes())
@@ -413,11 +441,45 @@ async fn complete_with_responses(
     });
 
     tokio::time::timeout(std::time::Duration::from_secs(2), async {
-        let result = store.complete(&upload, &[part], checksum).await;
+        let result = run(store).await;
         server.await?;
         result
     })
     .await?
+}
+
+fn error_response(status: &str, code: &str) -> String {
+    let body = format!("<Error><Code>{code}</Code></Error>");
+    format!("{status}\r\nContent-Length: {}\r\n\r\n{body}", body.len())
+}
+
+async fn complete_with_responses(
+    status: &str,
+    code: &str,
+    head: impl FnOnce([u8; 32], i64) -> String,
+) -> anyhow::Result<CompleteOutcome> {
+    let size = 32;
+    let part = Part {
+        number: 1,
+        etag: "\"etag\"".into(),
+        sha256: Sha256::digest([b'a'; 32]).into(),
+    };
+    let checksum = Sha256::digest(part.sha256).into();
+    let upload = Upload::new(KEY, "finished".into(), size)?;
+    with_responses(
+        [
+            (
+                format!("POST /bucket/originals/{KEY}?uploadId=finished "),
+                error_response(status, code),
+            ),
+            (
+                format!("HEAD /bucket/originals/{KEY} "),
+                head(checksum, size),
+            ),
+        ],
+        async |store| store.complete(&upload, &[part], checksum).await,
+    )
+    .await
 }
 
 #[tokio::test]
@@ -448,7 +510,11 @@ async fn retry_requires_a_composite_checksum() -> anyhow::Result<()> {
         })
         .await;
         if accepted {
-            assert_eq!(result?.version(), "original", "{kind:?}, suffix {suffix:?}");
+            assert_eq!(
+                verified(result?).version(),
+                "original",
+                "{kind:?}, suffix {suffix:?}"
+            );
         } else {
             assert_manifest_mismatch(result.map(|_| ()));
         }
@@ -458,39 +524,123 @@ async fn retry_requires_a_composite_checksum() -> anyhow::Result<()> {
 
 #[tokio::test]
 #[ignore = "run with the adapter integration suite: cloud/test-s3.sh"]
+async fn completion_restarts_only_for_known_errors_and_missing_object() -> anyhow::Result<()> {
+    for (status, code) in [
+        ("400 Bad Request", "InvalidPart"),
+        ("404 Not Found", "NoSuchUpload"),
+        ("409 Conflict", "ConditionalRequestConflict"),
+    ] {
+        let outcome = complete_with_responses(status, code, |_, _| HEAD_MISSING.into()).await?;
+        assert!(
+            matches!(outcome, CompleteOutcome::Restart),
+            "{code}: {outcome:?}"
+        );
+    }
+    let error =
+        complete_with_responses("403 Forbidden", "AccessDenied", |_, _| HEAD_MISSING.into())
+            .await
+            .expect_err("missing object alone must not authorize a restart");
+    assert_completion_code(&error, "AccessDenied");
+    Ok(())
+}
+
+fn assert_completion_code(error: &anyhow::Error, expected: &str) {
+    let code = error
+        .downcast_ref::<SdkError<CompleteMultipartUploadError>>()
+        .and_then(SdkError::as_service_error)
+        .and_then(ProvideErrorMetadata::code);
+    assert_eq!(code, Some(expected), "{error:?}");
+}
+
+#[tokio::test]
+#[ignore = "run with the adapter integration suite: cloud/test-s3.sh"]
 async fn retry_preserves_completion_conflict_when_verification_fails() -> anyhow::Result<()> {
     let conflict = "ConditionalRequestConflict";
-    for missing in [true, false] {
-        let result = complete_with_responses("409 Conflict", conflict, |checksum, size| {
-            if missing {
-                "404 Not Found\r\nContent-Length: 0\r\n\r\n".into()
-            } else {
-                checksum_head(size + 1, &STANDARD.encode(checksum), Some("COMPOSITE"))
-            }
-        })
-        .await;
-        let error = result
-            .map(|_| ())
-            .expect_err("conflict unexpectedly recovered");
-        let code = error
-            .downcast_ref::<SdkError<CompleteMultipartUploadError>>()
-            .and_then(SdkError::as_service_error)
-            .and_then(ProvideErrorMetadata::code);
-        assert_eq!(code, Some(conflict), "{error:?}");
-        if missing {
-            assert!(
-                error.downcast_ref::<SdkError<HeadObjectError>>().is_some(),
-                "missing fallback HEAD error: {error:?}"
-            );
-        } else {
-            assert_manifest_mismatch(Err(error));
-        }
+    for head in HEAD_UNCERTAIN {
+        let error = complete_with_responses("409 Conflict", conflict, |_, _| head.into())
+            .await
+            .expect_err("uncertain HEAD must not authorize a restart");
+        assert_completion_code(&error, conflict);
+        assert!(
+            error.downcast_ref::<SdkError<HeadObjectError>>().is_some(),
+            "missing fallback HEAD error: {error:?}"
+        );
     }
+    let mismatch = complete_with_responses("409 Conflict", conflict, |checksum, size| {
+        checksum_head(size + 1, &STANDARD.encode(checksum), Some("COMPOSITE"))
+    })
+    .await
+    .expect_err("object does not match the frozen manifest");
+    assert_completion_code(&mismatch, conflict);
+    assert_manifest_mismatch(Err(mismatch));
 
     let recovered = complete_with_responses("409 Conflict", conflict, |checksum, size| {
         checksum_head(size, &STANDARD.encode(checksum), Some("COMPOSITE"))
     })
     .await?;
-    assert_eq!(recovered.version(), "original");
+    assert_eq!(verified(recovered).version(), "original");
     Ok(())
+}
+
+#[tokio::test]
+#[ignore = "run with the adapter integration suite: cloud/test-s3.sh"]
+async fn resume_does_not_restart_when_head_is_uncertain() -> anyhow::Result<()> {
+    let upload = Upload::new(KEY, "finished".into(), 32)?;
+    for head in HEAD_UNCERTAIN {
+        let error = with_responses(
+            [
+                (
+                    format!("GET /bucket/originals/{KEY}?x-id=ListParts&uploadId=finished "),
+                    error_response("404 Not Found", "NoSuchUpload"),
+                ),
+                (format!("HEAD /bucket/originals/{KEY} "), head.into()),
+            ],
+            async |store| store.resume(&upload, None).await,
+        )
+        .await
+        .expect_err("uncertain HEAD must not authorize a restart");
+        let code = error
+            .downcast_ref::<SdkError<ListPartsError>>()
+            .and_then(SdkError::as_service_error)
+            .and_then(ProvideErrorMetadata::code);
+        assert_eq!(code, Some("NoSuchUpload"), "{error:?}");
+        assert!(
+            error.downcast_ref::<SdkError<HeadObjectError>>().is_some(),
+            "missing fallback HEAD error: {error:?}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "run with the adapter integration suite: cloud/test-s3.sh"]
+async fn abort_requires_parts_to_be_gone() {
+    for (body, expected_error) in [
+        ("<ListPartsResult/>", None),
+        (
+            "<ListPartsResult><Part><PartNumber>1</PartNumber></Part></ListPartsResult>",
+            Some("S3 multipart parts remain after abort"),
+        ),
+    ] {
+        let result = with_responses(
+            [
+                (
+                    format!("DELETE /bucket/originals/{KEY}?"),
+                    "204 No Content\r\nContent-Length: 0\r\n\r\n".into(),
+                ),
+                (
+                    format!("GET /bucket/originals/{KEY}?"),
+                    format!("200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len()),
+                ),
+            ],
+            async |store| store.abort(KEY, "expired").await,
+        )
+        .await;
+        if let Some(expected) = expected_error {
+            let error = result.expect_err("an abort with parts remaining must be retried");
+            assert!(error.to_string().contains(expected), "{error:#}");
+        } else {
+            result.expect("an aborted attempt with no parts should be clean");
+        }
+    }
 }
