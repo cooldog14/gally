@@ -209,29 +209,35 @@ moving anything.
 retention in the off-host tool, for example `restic forget --keep-daily 7
 --keep-weekly 4` after its backup.
 
+### Copy a snapshot off-host
+
 **Off-host copy is not configured.** Save an archive somewhere private, then
 copy it to your off-host storage with rclone/restic and alert on failures.
 Stop only the sidecar while reading `current`, so the archive cannot span
-two different snapshots:
+two different snapshots. Pass the deployment's Compose options to
+`archive_current` so all three commands use the same volumes. Define the
+function in your shell:
 
 ```sh
-(
-  set -e
+archive_current() (
   umask 077
-  work=$(mktemp -d)
+  work=$(mktemp -d) || exit 1
   (
-    trap 'docker compose start backup' EXIT
+    trap 'status=$?; docker compose "$@" start backup || exit 1; exit "$status"' EXIT
     trap 'exit 129' HUP
     trap 'exit 130' INT
     trap 'exit 143' TERM
-    docker compose stop backup
-    docker compose run --rm -T --no-deps --entrypoint tar backup \
+    docker compose "$@" stop backup || exit 1
+    docker compose "$@" run --rm -T --no-deps --entrypoint tar backup \
       -C /backups/current -cf - galleries.db photos > "$work/gally.tar.partial"
-  )
-  mv "$work/gally.tar.partial" "$work/gally.tar"
+  ) || exit 1
+  mv "$work/gally.tar.partial" "$work/gally.tar" || exit 1
   printf 'Archive to copy off-host: %s/gally.tar\n' "$work"
 )
 ```
+
+Run `archive_current` for the default Compose configuration. For a restored
+deployment, pass the restore override as shown below.
 
 ### Restore drill
 
@@ -397,12 +403,17 @@ docker compose -f compose.yaml -f "$override" up -d --no-build --no-deps gally
 Verify the recovered server and a known original before starting the sidecar.
 Use the same restore override: it gives the recovered sidecar a separate
 backup volume, so it cannot replace `current` on the former volume even if
-both copies have the same library ID. Keep the former backup volume and
-point off-host copies at the recovered backup volume after verifying its
-first snapshot.
+both copies have the same library ID. Keep the former backup volume.
 
 ```sh
 docker compose -f compose.yaml -f "$override" up -d --no-build --no-deps backup
+```
+
+After verifying the recovered sidecar's first snapshot, use the same
+override with the [off-host archive recipe](#copy-a-snapshot-off-host):
+
+```sh
+archive_current -f compose.yaml -f "$override"
 ```
 
 Roll back only if the former healthy data volume and Compose configuration
