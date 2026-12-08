@@ -10,6 +10,11 @@ ALTER TABLE upload_reservations
 
 -- Migration 001 could reserve sizes the multipart plan cannot hold.
 UPDATE upload_reservations SET retired = true WHERE size > 8388608::bigint * 10000;
+ALTER TABLE upload_reservations
+    ADD CONSTRAINT active_upload_size_limit CHECK (retired OR size <= 8388608::bigint * 10000);
+
+CREATE INDEX upload_reservations_active_by_slug ON upload_reservations (slug)
+    WHERE published_version IS NULL AND NOT retired;
 
 CREATE TABLE preview_jobs (
     object_key uuid PRIMARY KEY REFERENCES photos (object_key) ON DELETE CASCADE
@@ -91,8 +96,8 @@ BEGIN
 END;
 $$;
 
--- Only retire the failed attempt observed by the caller. Keep the key and ID
--- so cleanup can still reconcile late completions at that key.
+-- Retire only the observed attempt (NULL if still unbound). Keep the key
+-- and ID so cleanup can still reconcile late completions at that key.
 CREATE FUNCTION retire_multipart(p_slug text, p_upload_id uuid, p_multipart_id text)
 RETURNS void LANGUAGE plpgsql AS $$
 BEGIN
@@ -102,7 +107,8 @@ BEGIN
     END IF;
 
     UPDATE upload_reservations SET retired = true
-    WHERE slug = p_slug AND upload_id = p_upload_id AND multipart_id = p_multipart_id
+    WHERE slug = p_slug AND upload_id = p_upload_id
+        AND multipart_id IS NOT DISTINCT FROM p_multipart_id
         AND published_version IS NULL;
     IF NOT FOUND THEN
         RAISE EXCEPTION 'cannot retire this multipart attempt' USING ERRCODE = 'P1001';
@@ -155,7 +161,7 @@ $$;
 -- not from a browser or from the response headers of a still-running Complete.
 CREATE FUNCTION publish_upload(
     p_slug text, p_upload_id uuid, p_object_key uuid, p_version text,
-    p_size bigint, p_composite_sha256 bytea
+    p_size bigint, p_composite_sha256 bytea, p_capture_ms bigint
 ) RETURNS text LANGUAGE plpgsql AS $$
 DECLARE
     upload upload_reservations%ROWTYPE;
@@ -185,7 +191,8 @@ BEGIN
     END IF;
 
     INSERT INTO photos (slug, name, size, created, object_key, object_version)
-    VALUES (p_slug, photo_name, upload.size, floor(extract(epoch FROM statement_timestamp()) * 1000)::bigint,
+    VALUES (p_slug, photo_name, upload.size,
+            coalesce(p_capture_ms, floor(extract(epoch FROM statement_timestamp()) * 1000)::bigint),
             upload.object_key, p_version);
     UPDATE upload_reservations SET published_version = p_version
     WHERE slug = p_slug AND upload_id = p_upload_id;
